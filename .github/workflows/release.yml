@@ -24,11 +24,21 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Validate Spotify client ID
+        shell: pwsh
+        env:
+          VITE_SPOTIFY_CLIENT_ID: ${{ secrets.VITE_SPOTIFY_CLIENT_ID }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:VITE_SPOTIFY_CLIENT_ID)) {
+            throw "Missing Actions secret: VITE_SPOTIFY_CLIENT_ID"
+          }
+
       - name: Build and publish signed updater release
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          VITE_SPOTIFY_CLIENT_ID: ${{ secrets.VITE_SPOTIFY_CLIENT_ID }}
         with:
           tagName: v__VERSION__
           releaseName: Rustify v__VERSION__
@@ -40,6 +50,7 @@ jobs:
             - Популярные треки на странице артиста с загрузкой следующих результатов; исправлена пагинация Spotify.
             - Текст песни и обложка в изменяемой боковой панели; переход к артисту по нажатию на его имя.
             - Профиль Spotify открывается в браузере; обновлены элементы управления плеером и компоновка интерфейса.
+            - Исправлены настройки Spotify в релизной сборке и ссылка для загрузки обновлений.
 
             ## English
 
@@ -48,7 +59,50 @@ jobs:
             - Popular tracks on artist pages with pagination; fixed Spotify artist-track search paging.
             - Lyrics and album artwork in a resizable side panel; click an artist name to open their page.
             - Spotify profiles open in the browser; refined player controls and interface layout.
+            - Fixed Spotify configuration in release builds and the updater download URL.
           releaseDraft: false
           prerelease: false
           args: --bundles nsis
           uploadUpdaterJson: true
+
+      - name: Use direct downloads in updater manifest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $releaseJson = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG" | Out-String
+          $release = $releaseJson | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not read release assets for $env:RELEASE_TAG"
+          }
+
+          $manifestPath = Join-Path $env:RUNNER_TEMP "latest.json"
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern latest.json --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not download latest.json for $env:RELEASE_TAG"
+          }
+
+          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+          foreach ($platform in $manifest.platforms.PSObject.Properties) {
+            if ($platform.Value.url -match "/releases/assets/([0-9]+)$") {
+              $assetId = [long]$Matches[1]
+              $asset = $release.assets | Where-Object { $_.id -eq $assetId } | Select-Object -First 1
+              if (-not $asset) {
+                throw "No release asset found for updater URL $($platform.Value.url)"
+              }
+              $platform.Value.url = $asset.browser_download_url
+            }
+          }
+
+          $remainingApiUrls = @($manifest.platforms.PSObject.Properties | Where-Object { $_.Value.url -match "^https://api\.github\.com/.*/releases/assets/" })
+          if ($remainingApiUrls.Count -gt 0) {
+            throw "Updater manifest still contains GitHub API asset URLs"
+          }
+
+          $json = $manifest | ConvertTo-Json -Depth 100
+          [System.IO.File]::WriteAllText($manifestPath, $json, [System.Text.UTF8Encoding]::new($false))
+          gh release upload $env:RELEASE_TAG $manifestPath --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not publish the corrected latest.json"
+          }
