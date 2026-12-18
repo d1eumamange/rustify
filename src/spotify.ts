@@ -193,8 +193,6 @@ const scopes = [
 ].join(" ");
 
 let sdkPromise: Promise<void> | undefined;
-const spotifySdkIntegrity =
-  "sha384-5a90kfdWLK0fz3f7/ocDdtWlvzN0oWezuYeS9jgpVcV9fUCu7sXi6svQmQ6s4h0b";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -437,7 +435,6 @@ async function loadSdk(): Promise<void> {
 
     const script = document.createElement("script");
     script.src = "https://sdk.scdn.co/spotify-player.js";
-    script.integrity = spotifySdkIntegrity;
     script.crossOrigin = "anonymous";
     script.async = true;
     script.onerror = () => {
