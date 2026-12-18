@@ -2705,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "rustify-audio-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpal",
  "rtrb",
@@ -2715,7 +2715,7 @@ dependencies = [
 
 [[package]]
 name = "rustify-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustify-audio-engine",
  "serde",

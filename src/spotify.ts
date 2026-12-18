@@ -831,9 +831,21 @@ export class SpotifyPlaybackClient {
     );
     const payload: unknown = this.parseJson(response.body);
     if (response.status < 200 || response.status >= 300 || !isRecord(payload)) {
-      throw new Error(`Spotify token refresh failed (${response.status})`);
+      throw this.tokenRequestError("token refresh", response.status, response.body);
     }
     await this.applyTokenResponse(payload);
+  }
+
+  private tokenRequestError(operation: string, status: number, body: string): Error {
+    const payload = this.parseJson(body);
+    const details = isRecord(payload)
+      ? [stringValue(payload.error), stringValue(payload.error_description)]
+          .filter(Boolean)
+          .join(": ")
+      : "";
+    return new Error(
+      `Spotify ${operation} failed (${status})${details ? `: ${details}` : ""}`,
+    );
   }
 
   private async applyTokenResponse(payload: Record<string, unknown>): Promise<void> {

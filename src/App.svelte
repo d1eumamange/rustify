@@ -437,7 +437,7 @@
         pendingUpdate = update;
         updateAvailable = true;
       } else if (showCurrentVersion) {
-        noticeMessage = "Rustify is up to date";
+        noticeMessage = "Rustify is latest version";
         window.setTimeout(() => (noticeMessage = ""), 2600);
       }
     } catch (error) {
@@ -1142,7 +1142,7 @@
             class="connect-small"
             type="button"
             disabled={connecting}
-            onclick={connectSpotify}
+            onclick={() => connectSpotify()}
           >
             {connecting ? "Connecting…" : "Connect Spotify"}
           </button>

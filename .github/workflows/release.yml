@@ -32,7 +32,14 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: Rustify v__VERSION__
-          releaseBody: Signed Rustify release for Windows.
+          releaseBody: |
+            ## Русский
+
+            Альфа-версия Rustify для Windows с исправлением подключения Spotify и проверкой подписанных обновлений.
+
+            ## English
+
+            Rustify alpha for Windows with a Spotify sign-in fix and signed in-app update checks.
           releaseDraft: false
           prerelease: false
           args: --bundles nsis
