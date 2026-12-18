@@ -8,6 +8,7 @@ export interface SpotifyTrack {
   artists: Array<{ id?: string; name: string }>;
   album: { id?: string; name: string; images: Array<{ url: string }> };
   duration_ms: number;
+  popularity?: number;
 }
 
 export interface SpotifyArtist {
@@ -54,7 +55,36 @@ export interface SpotifyPlaylist {
   trackCount: number;
 }
 
+export interface SpotifyShow {
+  id: string;
+  name: string;
+  description: string;
+  images: Array<{ url: string }>;
+  publisher: string;
+  totalEpisodes: number;
+}
+
+export interface SpotifyEpisode {
+  id: string;
+  uri: string;
+  name: string;
+  description: string;
+  images: Array<{ url: string }>;
+  duration_ms: number;
+  showName: string;
+}
+
+export interface SpotifySearchResults {
+  tracks: SpotifyTrack[];
+  artists: SpotifyArtist[];
+  albums: SpotifyAlbum[];
+  playlists: SpotifyPlaylist[];
+  shows: SpotifyShow[];
+  episodes: SpotifyEpisode[];
+}
+
 export interface SpotifyProfile {
+  id: string;
   displayName: string;
   images: Array<{ url: string }>;
 }
@@ -159,6 +189,7 @@ const scopes = [
   "playlist-read-collaborative",
   "playlist-modify-public",
   "playlist-modify-private",
+  "user-top-read",
 ].join(" ");
 
 let sdkPromise: Promise<void> | undefined;
@@ -215,6 +246,9 @@ function parseTrack(value: unknown): SpotifyTrack | null {
       images: parseImages(value.album.images),
     },
     duration_ms: value.duration_ms,
+    ...(typeof value.popularity === "number"
+      ? { popularity: value.popularity }
+      : {}),
   };
 }
 
@@ -334,6 +368,57 @@ function parsePlaylistPage(payload: unknown): SpotifyPage<SpotifyPlaylist> {
     total: typeof payload.total === "number" ? payload.total : items.length,
     hasMore: typeof payload.next === "string",
   };
+}
+
+function parseShow(value: unknown): SpotifyShow | null {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    typeof value.name !== "string"
+  ) {
+    return null;
+  }
+  return {
+    id: value.id,
+    name: value.name,
+    description: stringValue(value.description),
+    images: parseImages(value.images),
+    publisher: stringValue(value.publisher),
+    totalEpisodes: typeof value.total_episodes === "number"
+      ? value.total_episodes
+      : 0,
+  };
+}
+
+function parseEpisode(value: unknown): SpotifyEpisode | null {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    typeof value.uri !== "string" ||
+    typeof value.name !== "string"
+  ) {
+    return null;
+  }
+  const show = isRecord(value.show) ? value.show : {};
+  return {
+    id: value.id,
+    uri: value.uri,
+    name: value.name,
+    description: stringValue(value.description),
+    images: parseImages(value.images),
+    duration_ms: typeof value.duration_ms === "number" ? value.duration_ms : 0,
+    showName: stringValue(show.name),
+  };
+}
+
+function parseSearchItems<T>(
+  value: unknown,
+  parse: (item: unknown) => T | null,
+): T[] {
+  if (!isRecord(value) || !Array.isArray(value.items)) return [];
+  return value.items
+    .map(parse)
+    .filter((item): item is T => item !== null);
 }
 
 async function loadSdk(): Promise<void> {
@@ -565,13 +650,96 @@ export class SpotifyPlaybackClient {
       .catch(failConnection);
   }
 
-  async searchTracks(query: string): Promise<SpotifyTrack[]> {
-    const params = new URLSearchParams({ q: query, type: "track", limit: "10" });
+  async searchCatalog(query: string): Promise<SpotifySearchResults> {
+    const params = new URLSearchParams({
+      q: query,
+      type: "track,artist,album,playlist",
+      limit: "10",
+    });
     const payload = await this.apiGet(`/search?${params}`);
     if (!isRecord(payload) || !isRecord(payload.tracks)) {
       throw new Error("Spotify returned an unexpected search response");
     }
-    return parseTrackPage(payload.tracks).items;
+    const tracks = parseSearchItems(payload.tracks, parseTrack);
+    const playlists = parseSearchItems(payload.playlists, (item) =>
+      parsePlaylistPage({ items: [item] }).items[0] ?? null,
+    );
+    return {
+      tracks,
+      artists: parseSearchItems(payload.artists, parseArtist),
+      albums: parseSearchItems(payload.albums, parseAlbum),
+      playlists,
+      shows: parseSearchItems(payload.shows, parseShow),
+      episodes: parseSearchItems(payload.episodes, parseEpisode),
+    };
+  }
+
+  async searchPodcasts(
+    query: string,
+  ): Promise<Pick<SpotifySearchResults, "shows" | "episodes">> {
+    const params = new URLSearchParams({
+      q: query,
+      type: "show,episode",
+      limit: "10",
+    });
+    const payload = await this.apiGet(`/search?${params}`);
+    if (!isRecord(payload)) {
+      throw new Error("Spotify returned an unexpected podcast search response");
+    }
+    return {
+      shows: parseSearchItems(payload.shows, parseShow),
+      episodes: parseSearchItems(payload.episodes, parseEpisode),
+    };
+  }
+
+  async getArtistTopTracks(
+    artistId: string,
+    artistName: string,
+    offset = 0,
+  ): Promise<SpotifyPage<SpotifyTrack>> {
+    const escapedName = artistName.replace(/[\\"]/g, "\\$&");
+    const params = new URLSearchParams({
+      q: `artist:"${escapedName}"`,
+      type: "track",
+      limit: "10",
+      offset: String(offset),
+    });
+    const payload = await this.apiGet(`/search?${params}`);
+    if (!isRecord(payload) || !isRecord(payload.tracks)) {
+      throw new Error("Spotify returned an unexpected artist track list");
+    }
+
+    const page = parseTrackPage(payload.tracks);
+    return {
+      ...page,
+      items: page.items
+        .filter((track) =>
+          track.artists.some(
+            (artist) =>
+              artist.id === artistId ||
+              artist.name.toLocaleLowerCase() === artistName.toLocaleLowerCase(),
+          ),
+        )
+        .sort((left, right) => (right.popularity ?? 0) - (left.popularity ?? 0)),
+    };
+  }
+
+  async getTopTracks(): Promise<SpotifyTrack[]> {
+    return parseTrackPage(
+      await this.apiGet("/me/top/tracks?limit=10&time_range=medium_term"),
+    ).items;
+  }
+
+  async getTopArtists(): Promise<SpotifyArtist[]> {
+    const payload = await this.apiGet(
+      "/me/top/artists?limit=10&time_range=medium_term",
+    );
+    if (!isRecord(payload) || !Array.isArray(payload.items)) {
+      throw new Error("Spotify returned an unexpected top artist list");
+    }
+    return payload.items
+      .map(parseArtist)
+      .filter((artist): artist is SpotifyArtist => artist !== null);
   }
 
   async getArtist(artistId: string): Promise<SpotifyArtist> {
@@ -651,6 +819,7 @@ export class SpotifyPlaybackClient {
     const payload = await this.apiGet("/me");
     if (!isRecord(payload)) throw new Error("Spotify returned an invalid profile");
     return {
+      id: stringValue(payload.id),
       displayName: stringValue(payload.display_name) || "Spotify user",
       images: parseImages(payload.images),
     };

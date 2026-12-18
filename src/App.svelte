@@ -18,11 +18,15 @@
     type SpotifyPlaylist,
     type SpotifyProfile,
     type SpotifySdkTrack,
+    type SpotifySearchResults,
+    type SpotifyShow,
+    type SpotifyEpisode,
     type SpotifyTrack,
   } from "./spotify";
 
   type RepeatMode = "off" | "track" | "queue";
   type AppView = "discover" | "liked" | "playlist" | "artist" | "album";
+  type SearchCategory = "tracks" | "artists" | "albums" | "playlists" | "podcasts";
   type LyricsStatus = "idle" | "loading" | "synced" | "plain" | "missing" | "error";
   interface LyricLine {
     timeMs: number;
@@ -58,13 +62,28 @@
   let selectedPlaylist = $state<SpotifyPlaylist | null>(null);
   let selectedArtist = $state<SpotifyArtist | null>(null);
   let artistAlbums = $state<SpotifyAlbum[]>([]);
+  let artistTracks = $state<SpotifyTrack[]>([]);
+  let artistTracksHaveMore = $state(false);
+  let artistTracksOffset = $state(0);
   let artistAlbumsHaveMore = $state(false);
   let selectedAlbum = $state<SpotifyAlbum | null>(null);
   let albumParentArtist = $state<SpotifyArtist | null>(null);
   let albumTracks = $state<SpotifyTrack[]>([]);
   let loadingDetail = $state(false);
   let loadingMoreAlbums = $state(false);
+  let loadingMoreArtistTracks = $state(false);
   let results = $state<SpotifyTrack[]>([]);
+  let searchArtists = $state<SpotifyArtist[]>([]);
+  let searchAlbums = $state<SpotifyAlbum[]>([]);
+  let searchPlaylists = $state<SpotifyPlaylist[]>([]);
+  let searchShows = $state<SpotifyShow[]>([]);
+  let searchEpisodes = $state<SpotifyEpisode[]>([]);
+  let searchCategory = $state<SearchCategory>("tracks");
+  let personalTopArtists = $state<SpotifyArtist[]>([]);
+  let personalTopTracks = $state<SpotifyTrack[]>([]);
+  let discoverSuggestions = $state<SpotifySearchResults | null>(null);
+  let loadingDiscover = $state(false);
+  let discoverError = $state("");
   let savedTracks = $state<SpotifyTrack[]>([]);
   let playlistTracks = $state<SpotifyTrack[]>([]);
   let collectionHasMore = $state(false);
@@ -84,7 +103,10 @@
   let plainLyrics = $state("");
   let lyricsStatus = $state<LyricsStatus>("idle");
   let lyricsVisible = $state(false);
-  let imageExpanded = $state(false);
+  let artworkVisible = $state(false);
+  let playerPanelOpen = $derived(lyricsVisible || artworkVisible);
+  let playerPanelWidth = $state(400);
+  let resizingPlayerPanel = $state(false);
   let playlistMenuOpen = $state(false);
   let playlistMenuTrack = $state<SpotifyTrack | null>(null);
   let settingsOpen = $state(false);
@@ -110,9 +132,19 @@
       ? savedTracks
       : view === "playlist"
         ? playlistTracks
-        : view === "album"
-          ? albumTracks
-          : results,
+        : view === "artist"
+          ? artistTracks
+          : view === "album"
+            ? albumTracks
+            : results,
+  );
+  let hasSearchResults = $derived(
+    results.length > 0 ||
+      searchArtists.length > 0 ||
+      searchAlbums.length > 0 ||
+      searchPlaylists.length > 0 ||
+      searchShows.length > 0 ||
+      searchEpisodes.length > 0,
   );
   let collectionHeading = $derived(
     view === "liked"
@@ -120,7 +152,7 @@
       : view === "playlist"
         ? selectedPlaylist?.name ?? "Playlist"
         : view === "artist"
-          ? selectedArtist?.name ?? "Artist"
+          ? selectedArtist?.name ?? "Popular tracks"
           : view === "album"
             ? selectedAlbum?.name ?? "Album"
             : "Search results",
@@ -140,6 +172,15 @@
     const minutes = Math.floor(seconds / 60);
     const remainingSeconds = Math.floor(seconds % 60);
     return `${minutes}:${String(remainingSeconds).padStart(2, "0")}`;
+  }
+
+  function uniqueById<T extends { id: string }>(items: T[]): T[] {
+    const seen = new Set<string>();
+    return items.filter((item) => {
+      if (seen.has(item.id)) return false;
+      seen.add(item.id);
+      return true;
+    });
   }
 
   function isRecord(value: unknown): value is Record<string, unknown> {
@@ -280,9 +321,13 @@
     sdkTrack: SpotifySdkTrack,
     durationMs: number,
   ): SpotifyTrack {
-    const knownTrack = [...results, ...savedTracks, ...playlistTracks].find(
-      (track) => track.uri === sdkTrack.uri,
-    );
+    const knownTrack = [
+      ...results,
+      ...artistTracks,
+      ...personalTopTracks,
+      ...savedTracks,
+      ...playlistTracks,
+    ].find((track) => track.uri === sdkTrack.uri);
     if (knownTrack) return knownTrack;
 
     return {
@@ -349,6 +394,58 @@
     }
     loadingLibrary = false;
     if (currentTrack) void refreshLikedStatus(currentTrack);
+    void loadPersonalDiscover();
+  }
+
+  async function loadPersonalDiscover(): Promise<void> {
+    loadingDiscover = true;
+    discoverError = "";
+    discoverSuggestions = null;
+    try {
+      const [artists, tracks] = await Promise.all([
+        spotify.getTopArtists(),
+        spotify.getTopTracks(),
+      ]);
+      personalTopArtists = artists;
+      personalTopTracks = tracks;
+      const catalogs = await Promise.allSettled(
+        artists.slice(0, 3).map((artist) => spotify.searchCatalog(artist.name)),
+      );
+      const availableCatalogs = catalogs.flatMap((result) =>
+        result.status === "fulfilled" ? [result.value] : [],
+      );
+      const failedCatalog = catalogs.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (failedCatalog) {
+        discoverError = `Some Spotify suggestions could not be loaded: ${String(failedCatalog.reason)}`;
+      }
+
+      const knownTrackIds = new Set(tracks.map((track) => track.id));
+      discoverSuggestions = {
+        tracks: uniqueById(
+          availableCatalogs.flatMap((catalog) => catalog.tracks),
+        )
+          .filter((track) => !knownTrackIds.has(track.id))
+          .sort((left, right) => (right.popularity ?? 0) - (left.popularity ?? 0))
+          .slice(0, 12),
+        artists: uniqueById(artists),
+        albums: uniqueById(
+          availableCatalogs.flatMap((catalog) => catalog.albums),
+        ).slice(0, 12),
+        playlists: uniqueById(
+          availableCatalogs.flatMap((catalog) => catalog.playlists),
+        ).slice(0, 12),
+        shows: [],
+        episodes: [],
+      };
+    } catch (error) {
+      personalTopArtists = [];
+      personalTopTracks = [];
+      discoverError = `Could not load personalized Discover picks: ${String(error)}. Reconnect Spotify to approve the new listening-history permission.`;
+    } finally {
+      loadingDiscover = false;
+    }
   }
 
   async function connectSpotify(savedRefreshToken?: string): Promise<void> {
@@ -530,8 +627,22 @@
         position = 0;
         duration = 0;
         results = [];
+        searchArtists = [];
+        searchAlbums = [];
+        searchPlaylists = [];
+        searchShows = [];
+        searchEpisodes = [];
+        artistTracks = [];
+        artistTracksHaveMore = false;
+        artistTracksOffset = 0;
+        personalTopArtists = [];
+        personalTopTracks = [];
+        discoverSuggestions = null;
+        discoverError = "";
         savedTracks = [];
         playlistTracks = [];
+        lyricsVisible = false;
+        artworkVisible = false;
         view = "discover";
         settingsOpen = false;
         noticeMessage = "Spotify disconnected";
@@ -541,12 +652,94 @@
       }
     }
 
-  function toggleLyricsPanel(): void {
-      lyricsVisible = !lyricsVisible;
-      if (lyricsVisible && currentTrack && lyricsStatus === "idle") {
-        void loadLyrics(currentTrack);
-      }
+  async function reauthorizeSpotify(): Promise<void> {
+    if (connected) {
+      await signOutSpotify();
+      if (connected) return;
     }
+    await connectSpotify();
+  }
+
+  async function openSpotifyWebsite(url: string): Promise<void> {
+    try {
+      await invoke("open_spotify_web_url", { url });
+    } catch (error) {
+      errorMessage = `Could not open Spotify in your browser: ${String(error)}`;
+    }
+  }
+
+  function openSpotifyProfile(): void {
+    if (!profile?.id) {
+      errorMessage = "Spotify did not provide a profile link for this account.";
+      return;
+    }
+    void openSpotifyWebsite(
+      `https://open.spotify.com/user/${encodeURIComponent(profile.id)}`,
+    );
+  }
+
+  function toggleLyricsPanel(): void {
+    const opening = !lyricsVisible;
+    lyricsVisible = opening;
+    if (opening && !artworkVisible) setPlayerPanelWidth(400);
+    if (lyricsVisible && currentTrack && lyricsStatus === "idle") {
+      void loadLyrics(currentTrack);
+    }
+  }
+
+  function toggleArtworkPanel(): void {
+    const opening = !artworkVisible;
+    artworkVisible = opening;
+    if (opening && !lyricsVisible) setPlayerPanelWidth(400);
+  }
+
+  function setPlayerPanelWidth(width: number): void {
+    const { min, max } = getPlayerPanelWidthLimits();
+    playerPanelWidth = Math.max(min, Math.min(max, width));
+  }
+
+  function getPlayerPanelWidthLimits(): { min: number; max: number } {
+    const max = Math.min(
+      520,
+      Math.max(250, window.innerWidth - 232 - 320),
+    );
+    return { min: Math.min(300, max), max };
+  }
+
+  function startPlayerPanelResize(event: PointerEvent): void {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    resizingPlayerPanel = true;
+  }
+
+  function handlePlayerPanelPointerMove(event: PointerEvent): void {
+    if (!resizingPlayerPanel) return;
+    setPlayerPanelWidth(window.innerWidth - event.clientX);
+  }
+
+  function handlePlayerPanelPointerUp(): void {
+    resizingPlayerPanel = false;
+  }
+
+  function handlePlayerPanelResizeKeydown(event: KeyboardEvent): void {
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setPlayerPanelWidth(playerPanelWidth + 20);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      setPlayerPanelWidth(playerPanelWidth - 20);
+    }
+  }
+
+  function closePlayerPanel(): void {
+    lyricsVisible = false;
+    artworkVisible = false;
+    resizingPlayerPanel = false;
+  }
+
+  function handleWindowResize(): void {
+    if (playerPanelOpen) setPlayerPanelWidth(playerPanelWidth);
+  }
 
   function openTrackContextMenu(event: MouseEvent, track: SpotifyTrack): void {
       event.preventDefault();
@@ -568,6 +761,9 @@
     albumTracks = [];
     selectedArtist = null;
     artistAlbums = [];
+    artistTracks = [];
+    artistTracksHaveMore = false;
+    artistTracksOffset = 0;
     artistAlbumsHaveMore = false;
     loadingDetail = true;
     errorMessage = "";
@@ -582,6 +778,19 @@
       selectedArtist = artist;
       artistAlbums = albums.items;
       artistAlbumsHaveMore = albums.hasMore;
+      try {
+        const trackPage = await spotify.getArtistTopTracks(
+          artistId,
+          artist.name,
+        );
+        if (requestId !== detailRequestId) return;
+        artistTracks = trackPage.items;
+        artistTracksHaveMore = trackPage.hasMore;
+        artistTracksOffset = 10;
+      } catch (error) {
+        if (requestId !== detailRequestId) return;
+        errorMessage = `Could not load artist tracks: ${String(error)}`;
+      }
     } catch (error) {
       if (requestId !== detailRequestId) return;
       errorMessage = `Could not open artist: ${String(error)}`;
@@ -656,6 +865,7 @@
     view = detailOrigin;
     selectedArtist = null;
     artistAlbums = [];
+    artistTracks = [];
     selectedAlbum = null;
     albumParentArtist = null;
     albumTracks = [];
@@ -675,6 +885,30 @@
       errorMessage = `Could not load more albums: ${String(error)}`;
     } finally {
       loadingMoreAlbums = false;
+    }
+  }
+
+  async function loadMoreArtistTracks(): Promise<void> {
+    if (!selectedArtist || loadingMoreArtistTracks || !artistTracksHaveMore) return;
+    const artistId = selectedArtist.id;
+    loadingMoreArtistTracks = true;
+    try {
+      const page = await spotify.getArtistTopTracks(
+        artistId,
+        selectedArtist.name,
+        artistTracksOffset,
+      );
+      if (view !== "artist" || selectedArtist?.id !== artistId) return;
+      artistTracks = uniqueById([...artistTracks, ...page.items]).sort(
+        (left, right) => (right.popularity ?? 0) - (left.popularity ?? 0),
+      );
+      artistTracksOffset += 10;
+      artistTracksHaveMore = page.hasMore;
+    } catch (error) {
+      if (view !== "artist" || selectedArtist?.id !== artistId) return;
+      errorMessage = `Could not load more artist tracks: ${String(error)}`;
+    } finally {
+      loadingMoreArtistTracks = false;
     }
   }
 
@@ -711,8 +945,44 @@
     errorMessage = "";
     view = "discover";
     selectedPlaylist = null;
+    results = [];
+    searchArtists = [];
+    searchAlbums = [];
+    searchPlaylists = [];
+    searchShows = [];
+    searchEpisodes = [];
     try {
-      results = await spotify.searchTracks(searchTerm);
+      const [catalogResult, podcastResult] = await Promise.allSettled([
+        spotify.searchCatalog(searchTerm),
+        spotify.searchPodcasts(searchTerm),
+      ]);
+      if (catalogResult.status === "rejected") throw catalogResult.reason;
+      const catalog = catalogResult.value;
+      results = catalog.tracks;
+      searchArtists = catalog.artists;
+      searchAlbums = catalog.albums;
+      const matchedUserPlaylists = playlists.filter((playlist) =>
+        playlist.name.toLocaleLowerCase().includes(searchTerm.toLocaleLowerCase()),
+      );
+      searchPlaylists = uniqueById([
+        ...catalog.playlists,
+        ...matchedUserPlaylists,
+      ]);
+      searchCategory = "tracks";
+      if (podcastResult.status === "fulfilled") {
+        searchShows = podcastResult.value.shows;
+        searchEpisodes = podcastResult.value.episodes;
+      } else {
+        searchShows = [];
+        searchEpisodes = [];
+        errorMessage = `Podcast search failed: ${String(podcastResult.reason)}`;
+      }
+      searchCategory =
+        results.length > 0 ? "tracks"
+        : searchArtists.length > 0 ? "artists"
+        : searchAlbums.length > 0 ? "albums"
+        : searchPlaylists.length > 0 ? "playlists"
+        : "podcasts";
     } catch (error) {
       errorMessage = `Spotify search failed: ${String(error)}`;
     } finally {
@@ -788,10 +1058,14 @@
     selectedPlaylist = null;
   }
 
-  async function playTrack(track: SpotifyTrack, index: number): Promise<void> {
+  async function playTrack(
+    track: SpotifyTrack,
+    index: number,
+    tracks = activeTracks,
+  ): Promise<void> {
     errorMessage = "";
     try {
-      await spotify.playTracks(activeTracks, index);
+      await spotify.playTracks(tracks, index);
       duration = track.duration_ms / 1000;
       position = 0;
       playing = true;
@@ -986,7 +1260,7 @@
 
   function closeOverlays(event: KeyboardEvent): void {
     if (event.key === "Escape") {
-      imageExpanded = false;
+      closePlayerPanel();
       playlistMenuOpen = false;
       playlistMenuTrack = null;
       settingsOpen = false;
@@ -1036,9 +1310,20 @@
   <title>Rustify - Spotify Player</title>
   <meta name="description" content="A Spotify player for Windows." />
 </svelte:head>
-<svelte:window onkeydown={closeOverlays} onpointerdown={handleWindowPointerDown} />
+<svelte:window
+  onkeydown={closeOverlays}
+  onpointerdown={handleWindowPointerDown}
+  onpointermove={handlePlayerPanelPointerMove}
+  onpointerup={handlePlayerPanelPointerUp}
+  onresize={handleWindowResize}
+/>
 
-<div class="app-shell" inert={updateAvailable}>
+<div
+  class:with-player-panel={playerPanelOpen}
+  class="app-shell"
+  style={`--player-panel-width:${playerPanelOpen ? playerPanelWidth : 0}px`}
+  inert={updateAvailable}
+>
   <aside class="sidebar">
     <div class="brand">
       <span class="brand-mark">R</span>
@@ -1127,7 +1412,13 @@
       </div>
       <div class="account-area">
         {#if connected && profile}
-          <div class="profile-chip" title={profile.displayName}>
+          <button
+            class="profile-chip"
+            type="button"
+            title="Open your Spotify profile in the browser"
+            disabled={!profile.id}
+            onclick={openSpotifyProfile}
+          >
             {#if profile.images[0]?.url}
               <img src={profile.images[0].url} alt="" />
             {:else}
@@ -1136,7 +1427,7 @@
               </span>
             {/if}
             <span class="profile-name">{profile.displayName}</span>
-          </div>
+          </button>
         {:else if !connected}
           <button
             class="connect-small"
@@ -1154,27 +1445,6 @@
           title="Settings"
           onclick={() => (settingsOpen = true)}
         >⚙</button>
-        <div class="window-controls">
-          <button
-            type="button"
-            aria-label="Minimize window"
-            title="Minimize"
-            onclick={() => runWindowAction("minimize")}
-          >−</button>
-          <button
-            type="button"
-            aria-label="Maximize window"
-            title="Maximize"
-            onclick={() => runWindowAction("toggleMaximize")}
-          >□</button>
-          <button
-            class="close-window"
-            type="button"
-            aria-label="Close window"
-            title="Close"
-            onclick={() => runWindowAction("close")}
-          >×</button>
-        </div>
       </div>
     </header>
 
@@ -1205,9 +1475,9 @@
         <form class="spotify-search" onsubmit={searchSpotify}>
           <span aria-hidden="true">⌕</span>
           <input
-            aria-label="Search Spotify tracks"
+            aria-label="Search Spotify"
             bind:value={query}
-            placeholder="Search songs, artists, albums"
+            placeholder="Search songs, artists, albums, playlists, podcasts"
             disabled={searching}
           />
           <button type="submit" disabled={searching || !query.trim()}>
@@ -1225,23 +1495,15 @@
     {/if}
 
     {#if view !== "artist" && view !== "album"}
-    <section
-      class:lyrics-hidden={!lyricsVisible}
-      class="player-stage"
-      aria-label="Now playing and lyrics"
-    >
+    <section class="player-stage" aria-label="Now playing">
       <div class="track-hero">
         {#if coverFor(currentTrack)}
-          <button
+          <div
             class="album-art-button"
-            type="button"
-            aria-label="Expand album artwork"
-            title="Open album artwork"
-            onclick={() => (imageExpanded = true)}
+            aria-hidden="true"
           >
             <img src={coverFor(currentTrack)} alt="Album artwork" />
-            <span class="art-expand-icon" aria-hidden="true">⤢</span>
-          </button>
+          </div>
         {:else}
           <div class="album-art-empty">♫</div>
         {/if}
@@ -1300,98 +1562,8 @@
               </div>
             {/if}
           </div>
-          <button
-            class:lyrics-active={lyricsVisible}
-            class="lyrics-toggle-button"
-            type="button"
-            aria-pressed={lyricsVisible}
-            onclick={toggleLyricsPanel}
-          >{lyricsVisible ? "Hide lyrics" : "Show lyrics"}</button>
         </div>
       </div>
-
-      {#if lyricsVisible}
-      <section
-        class="lyrics-panel"
-        aria-label="Lyrics"
-        transition:fade={{ duration: 260 }}
-      >
-        <div class="lyrics-header">
-          <div>
-            <p class="eyebrow">LYRICS</p>
-            <span>
-              {lyricsStatus === "synced"
-                ? "Synchronized"
-                : lyricsStatus === "plain"
-                  ? "Not synchronized"
-                  : lyricsStatus === "loading"
-                    ? "Finding lyrics…"
-                    : "LRCLIB"}
-            </span>
-          </div>
-          {#if lyricsStatus === "synced"}
-            <span class="sync-indicator"><i></i> LIVE SYNC</span>
-          {/if}
-        </div>
-
-        <div class="lyrics-scroll" bind:this={lyricsContainer}>
-          {#if !currentTrack}
-            <div class="lyrics-empty">
-              <span>♫</span>
-              <p>Lyrics will appear here</p>
-              <small>Play a track to follow along</small>
-            </div>
-          {:else if lyricsStatus === "loading"}
-            <div class="lyrics-empty">
-              <span class="subtle-spinner"></span>
-              <p>Finding lyrics</p>
-              <small>Matching title, artist and album</small>
-            </div>
-          {:else if lyricsStatus === "synced"}
-            <div class="lyrics-content synced-lyrics">
-              {#each lyricsLines as line, index (index)}
-                <button
-                  class:active={index === activeLyricIndex}
-                  class:passed={index < activeLyricIndex}
-                  class="lyric-line"
-                  data-lyric-index={index}
-                  type="button"
-                  title={`Seek to ${formatTime(line.timeMs / 1000)}`}
-                  aria-label={`Seek to ${formatTime(line.timeMs / 1000)}: ${line.text}`}
-                  disabled={!deviceReady}
-                  onclick={() => seekToLyric(line)}
-                >{line.text}</button>
-              {/each}
-            </div>
-          {:else if lyricsStatus === "plain"}
-            <div class="lyrics-content plain-lyrics">
-              {#each plainLyrics.split(/\r?\n/) as line, index (index)}
-                <p class="lyric-line">{line || "\u00a0"}</p>
-              {/each}
-            </div>
-          {:else if lyricsStatus === "missing"}
-            <div class="lyrics-empty">
-              <span>♪</span>
-              <p>Lyrics are not available</p>
-              <small>There is no matching entry for this track yet.</small>
-            </div>
-          {:else if lyricsStatus === "error"}
-            <div class="lyrics-empty">
-              <span>!</span>
-              <p>Could not load lyrics</p>
-              <small>Check your connection and try another track.</small>
-            </div>
-          {:else}
-            <div class="lyrics-empty">
-              <span>♪</span>
-              <p>Lyrics will appear here</p>
-              <small>Play a track to follow along</small>
-            </div>
-          {/if}
-        </div>
-        <div class="lyrics-footer">Lyrics provided by LRCLIB</div>
-      </section>
-      {/if}
     </section>
     {/if}
 
@@ -1424,6 +1596,50 @@
               {/if}
             </div>
           </div>
+
+          <div class="entity-section-heading artist-track-heading">
+            <div>
+              <p class="eyebrow">POPULARITY</p>
+              <h2>Popular tracks</h2>
+            </div>
+            <span>{artistTracks.length} tracks · Spotify popularity</span>
+          </div>
+          {#if artistTracks.length > 0}
+            <div class="track-list album-track-list artist-track-list">
+              {#each artistTracks as track, index (track.uri)}
+                <button
+                  class:current={currentTrack?.uri === track.uri}
+                  class="track-row"
+                  type="button"
+                  disabled={!deviceReady}
+                  onclick={() => playTrack(track, index)}
+                  oncontextmenu={(event) => openTrackContextMenu(event, track)}
+                >
+                  <span class="album-track-number">{index + 1}</span>
+                  <span class="row-track-name">
+                    <strong>{track.name}</strong>
+                    <small>{track.artists.map((artist) => artist.name).join(", ")}</small>
+                  </span>
+                  <span class="row-popularity">
+                    {track.popularity === undefined ? "—" : `${track.popularity}/100`}
+                  </span>
+                  <span class="row-play" aria-hidden="true">▶</span>
+                </button>
+              {/each}
+            </div>
+          {:else if !loadingDetail}
+            <div class="entity-empty">No artist tracks were returned by Spotify.</div>
+          {/if}
+          {#if artistTracksHaveMore}
+            <button
+              class="load-more-tracks"
+              type="button"
+              disabled={loadingMoreArtistTracks}
+              onclick={loadMoreArtistTracks}
+            >
+              {loadingMoreArtistTracks ? "Loading…" : "Load more tracks"}
+            </button>
+          {/if}
 
           <div class="entity-section-heading">
             <div>
@@ -1544,7 +1760,206 @@
           {/if}
         {/if}
       </section>
-    {:else if view !== "discover" || results.length > 0}
+    {:else if view === "discover" && (hasSearchResults || searching)}
+      <section class="collection-section" aria-label="Spotify search results">
+        <div class="collection-heading">
+          <div>
+            <p class="eyebrow">SPOTIFY</p>
+            <h2>Search results</h2>
+          </div>
+        </div>
+
+        {#if searching}
+          <div class="collection-empty">Searching Spotify…</div>
+        {:else}
+          <div class="search-tabs" role="tablist" aria-label="Search result types">
+            <button
+              class:active={searchCategory === "tracks"}
+              type="button"
+              role="tab"
+              aria-selected={searchCategory === "tracks"}
+              disabled={results.length === 0}
+              onclick={() => (searchCategory = "tracks")}
+            >Tracks <span>{results.length}</span></button>
+            <button
+              class:active={searchCategory === "artists"}
+              type="button"
+              role="tab"
+              aria-selected={searchCategory === "artists"}
+              disabled={searchArtists.length === 0}
+              onclick={() => (searchCategory = "artists")}
+            >Artists <span>{searchArtists.length}</span></button>
+            <button
+              class:active={searchCategory === "albums"}
+              type="button"
+              role="tab"
+              aria-selected={searchCategory === "albums"}
+              disabled={searchAlbums.length === 0}
+              onclick={() => (searchCategory = "albums")}
+            >Albums <span>{searchAlbums.length}</span></button>
+            <button
+              class:active={searchCategory === "playlists"}
+              type="button"
+              role="tab"
+              aria-selected={searchCategory === "playlists"}
+              disabled={searchPlaylists.length === 0}
+              onclick={() => (searchCategory = "playlists")}
+            >Playlists <span>{searchPlaylists.length}</span></button>
+            <button
+              class:active={searchCategory === "podcasts"}
+              type="button"
+              role="tab"
+              aria-selected={searchCategory === "podcasts"}
+              disabled={searchShows.length + searchEpisodes.length === 0}
+              onclick={() => (searchCategory = "podcasts")}
+            >Podcasts <span>{searchShows.length + searchEpisodes.length}</span></button>
+          </div>
+
+          {#if searchCategory === "tracks"}
+            {#if results.length > 0}
+              <div class="track-list">
+                {#each results as track, index (track.uri)}
+                  <button
+                    class:current={currentTrack?.uri === track.uri}
+                    class="track-row"
+                    type="button"
+                    disabled={!deviceReady}
+                    onclick={() => playTrack(track, index)}
+                    oncontextmenu={(event) => openTrackContextMenu(event, track)}
+                  >
+                    {#if track.album.images[0]?.url}
+                      <img class="row-art" src={track.album.images[0].url} alt="" />
+                    {:else}
+                      <span class="row-art row-art-placeholder">♫</span>
+                    {/if}
+                    <span class="row-track-name">
+                      <strong>{track.name}</strong>
+                      <small>{track.artists.map((artist) => artist.name).join(", ")}</small>
+                    </span>
+                    <span class="row-album">{track.album.name}</span>
+                    <span class="row-duration">{formatTime(track.duration_ms / 1000)}</span>
+                    <span class="row-like" aria-label="Liked">
+                      {likedTrackIds.includes(track.id) ? "♥" : ""}
+                    </span>
+                    <span class="row-play" aria-hidden="true">▶</span>
+                  </button>
+                {/each}
+              </div>
+            {:else}
+              <div class="collection-empty">No tracks matched this search.</div>
+            {/if}
+          {:else if searchCategory === "artists"}
+            {#if searchArtists.length > 0}
+              <div class="catalog-grid">
+                {#each searchArtists as artist (artist.id)}
+                  <button
+                    class="catalog-card"
+                    type="button"
+                    onclick={() => openArtist(artist.id)}
+                  >
+                    {#if artist.images[0]?.url}
+                      <img class="catalog-artist-image" src={artist.images[0].url} alt="" />
+                    {:else}
+                      <span class="catalog-placeholder">♫</span>
+                    {/if}
+                    <strong>{artist.name}</strong>
+                    <span>Artist</span>
+                  </button>
+                {/each}
+              </div>
+            {:else}
+              <div class="collection-empty">No artists matched this search.</div>
+            {/if}
+          {:else if searchCategory === "albums"}
+            {#if searchAlbums.length > 0}
+              <div class="catalog-grid">
+                {#each searchAlbums as album (album.id)}
+                  <button
+                    class="catalog-card"
+                    type="button"
+                    onclick={() => openAlbum(album.id)}
+                  >
+                    {#if album.images[0]?.url}
+                      <img src={album.images[0].url} alt="" />
+                    {:else}
+                      <span class="catalog-placeholder">♫</span>
+                    {/if}
+                    <strong>{album.name}</strong>
+                    <span>{album.artists.map((artist) => artist.name).join(", ")}</span>
+                  </button>
+                {/each}
+              </div>
+            {:else}
+              <div class="collection-empty">No albums matched this search.</div>
+            {/if}
+          {:else if searchCategory === "playlists"}
+            {#if searchPlaylists.length > 0}
+              <div class="catalog-grid">
+                {#each searchPlaylists as playlist (playlist.id)}
+                  <button
+                    class="catalog-card"
+                    type="button"
+                    onclick={() => selectPlaylist(playlist)}
+                  >
+                    {#if playlist.images[0]?.url}
+                      <img src={playlist.images[0].url} alt="" />
+                    {:else}
+                      <span class="catalog-placeholder">♫</span>
+                    {/if}
+                    <strong>{playlist.name}</strong>
+                    <span>{playlist.trackCount} tracks · {playlist.ownerName}</span>
+                  </button>
+                {/each}
+              </div>
+            {:else}
+              <div class="collection-empty">No playlists matched this search.</div>
+            {/if}
+          {:else}
+            {#if searchShows.length > 0}
+              <div class="catalog-grid">
+                {#each searchShows as show (show.id)}
+                  <button
+                    class="catalog-card"
+                    type="button"
+                    onclick={() => openSpotifyWebsite(`https://open.spotify.com/show/${show.id}`)}
+                  >
+                    {#if show.images[0]?.url}
+                      <img src={show.images[0].url} alt="" />
+                    {:else}
+                      <span class="catalog-placeholder">♫</span>
+                    {/if}
+                    <strong>{show.name}</strong>
+                    <span>{show.publisher || "Podcast"} · {show.totalEpisodes} episodes</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+            {#if searchEpisodes.length > 0}
+              <div class="catalog-grid episode-grid">
+                {#each searchEpisodes as episode (episode.id)}
+                  <button
+                    class="catalog-card"
+                    type="button"
+                    onclick={() => openSpotifyWebsite(`https://open.spotify.com/episode/${episode.id}`)}
+                  >
+                    {#if episode.images[0]?.url}
+                      <img src={episode.images[0].url} alt="" />
+                    {:else}
+                      <span class="catalog-placeholder">♫</span>
+                    {/if}
+                    <strong>{episode.name}</strong>
+                    <span>{episode.showName} · {formatTime(episode.duration_ms / 1000)}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+            {#if searchShows.length === 0 && searchEpisodes.length === 0}
+              <div class="collection-empty">No podcasts matched this search.</div>
+            {/if}
+          {/if}
+        {/if}
+      </section>
+    {:else if view !== "discover"}
       <section class="collection-section" aria-label={collectionHeading}>
         <div class="collection-heading">
           <div>
@@ -1607,6 +2022,185 @@
           {/if}
         {/if}
       </section>
+    {:else}
+      <section class="discover-section" aria-label="Personalized Discover">
+        <div class="collection-heading">
+          <div>
+            <p class="eyebrow">BASED ON YOUR LISTENING</p>
+            <h2>Made for you</h2>
+          </div>
+        </div>
+        {#if !connected}
+          <div class="collection-empty">Connect Spotify to get personalized picks.</div>
+        {:else if loadingDiscover}
+          <div class="collection-empty">Finding music based on your Spotify listening…</div>
+        {:else if discoverError}
+          <p class="error-message" role="alert">{discoverError}</p>
+        {/if}
+
+        {#if personalTopArtists.length > 0}
+          <div class="entity-section-heading">
+            <div>
+              <p class="eyebrow">YOUR LISTENING PROFILE</p>
+              <h2>Top artists</h2>
+            </div>
+            <span>Last 6 months</span>
+          </div>
+          <div class="catalog-grid">
+            {#each personalTopArtists.slice(0, 6) as artist (artist.id)}
+              <button
+                class="catalog-card"
+                type="button"
+                onclick={() => openArtist(artist.id)}
+              >
+                {#if artist.images[0]?.url}
+                  <img class="catalog-artist-image" src={artist.images[0].url} alt="" />
+                {:else}
+                  <span class="catalog-placeholder">♫</span>
+                {/if}
+                <strong>{artist.name}</strong>
+                <span>From your listening</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if personalTopTracks.length > 0}
+          <div class="entity-section-heading">
+            <div>
+              <p class="eyebrow">YOUR LISTENING PROFILE</p>
+              <h2>Top tracks</h2>
+            </div>
+            <span>Last 6 months</span>
+          </div>
+          <div class="track-list">
+            {#each personalTopTracks as track, index (track.uri)}
+              <button
+                class:current={currentTrack?.uri === track.uri}
+                class="track-row"
+                type="button"
+                disabled={!deviceReady}
+                onclick={() => playTrack(track, index, personalTopTracks)}
+                oncontextmenu={(event) => openTrackContextMenu(event, track)}
+              >
+                {#if track.album.images[0]?.url}
+                  <img class="row-art" src={track.album.images[0].url} alt="" />
+                {:else}
+                  <span class="row-art row-art-placeholder">♫</span>
+                {/if}
+                <span class="row-track-name">
+                  <strong>{track.name}</strong>
+                  <small>{track.artists.map((artist) => artist.name).join(", ")}</small>
+                </span>
+                <span class="row-album">{track.album.name}</span>
+                <span class="row-duration">{formatTime(track.duration_ms / 1000)}</span>
+                <span class="row-like" aria-label="Liked">
+                  {likedTrackIds.includes(track.id) ? "♥" : ""}
+                </span>
+                <span class="row-play" aria-hidden="true">▶</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if discoverSuggestions}
+          {#if discoverSuggestions.tracks.length > 0}
+            <div class="entity-section-heading">
+              <div>
+                <p class="eyebrow">FROM YOUR TOP ARTISTS</p>
+                <h2>Tracks to explore</h2>
+              </div>
+              <span>Popular on Spotify</span>
+            </div>
+            <div class="track-list">
+              {#each discoverSuggestions.tracks as track, index (track.uri)}
+                <button
+                  class:current={currentTrack?.uri === track.uri}
+                  class="track-row"
+                  type="button"
+                  disabled={!deviceReady}
+                  onclick={() => playTrack(track, index, discoverSuggestions?.tracks ?? [])}
+                  oncontextmenu={(event) => openTrackContextMenu(event, track)}
+                >
+                  {#if track.album.images[0]?.url}
+                    <img class="row-art" src={track.album.images[0].url} alt="" />
+                  {:else}
+                    <span class="row-art row-art-placeholder">♫</span>
+                  {/if}
+                  <span class="row-track-name">
+                    <strong>{track.name}</strong>
+                    <small>{track.artists.map((artist) => artist.name).join(", ")}</small>
+                  </span>
+                  <span class="row-album">{track.album.name}</span>
+                  <span class="row-duration">{formatTime(track.duration_ms / 1000)}</span>
+                  <span class="row-like" aria-label="Liked">
+                    {likedTrackIds.includes(track.id) ? "♥" : ""}
+                  </span>
+                  <span class="row-play" aria-hidden="true">▶</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+
+          {#if discoverSuggestions.albums.length > 0}
+            <div class="entity-section-heading">
+              <div>
+                <p class="eyebrow">FROM ARTISTS YOU LISTEN TO</p>
+                <h2>Albums</h2>
+              </div>
+            </div>
+            <div class="catalog-grid">
+              {#each discoverSuggestions.albums as album (album.id)}
+                <button
+                  class="catalog-card"
+                  type="button"
+                  onclick={() => openAlbum(album.id)}
+                >
+                  {#if album.images[0]?.url}
+                    <img src={album.images[0].url} alt="" />
+                  {:else}
+                    <span class="catalog-placeholder">♫</span>
+                  {/if}
+                  <strong>{album.name}</strong>
+                  <span>{album.artists.map((artist) => artist.name).join(", ")}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+
+          {#if discoverSuggestions.playlists.length > 0}
+            <div class="entity-section-heading">
+              <div>
+                <p class="eyebrow">PUBLIC PLAYLISTS</p>
+                <h2>Playlists to explore</h2>
+              </div>
+            </div>
+            <div class="catalog-grid">
+              {#each discoverSuggestions.playlists as playlist (playlist.id)}
+                <button
+                  class="catalog-card"
+                  type="button"
+                  onclick={() => selectPlaylist(playlist)}
+                >
+                  {#if playlist.images[0]?.url}
+                    <img src={playlist.images[0].url} alt="" />
+                  {:else}
+                    <span class="catalog-placeholder">♫</span>
+                  {/if}
+                  <strong>{playlist.name}</strong>
+                  <span>{playlist.trackCount} tracks · {playlist.ownerName}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        {/if}
+
+        {#if !loadingDiscover && !discoverError && personalTopArtists.length === 0 && personalTopTracks.length === 0}
+          <div class="collection-empty">
+            Spotify has no listening history to personalize Discover yet.
+          </div>
+        {/if}
+      </section>
     {/if}
     <footer class="main-footer">
       <span>RUSTIFY</span>
@@ -1614,17 +2208,150 @@
     </footer>
   </main>
 
+  <div class="window-controls">
+    <button
+      type="button"
+      aria-label="Minimize window"
+      title="Minimize"
+      onclick={() => runWindowAction("minimize")}
+    >−</button>
+    <button
+      type="button"
+      aria-label="Maximize window"
+      title="Maximize"
+      onclick={() => runWindowAction("toggleMaximize")}
+    >□</button>
+    <button
+      class="close-window"
+      type="button"
+      aria-label="Close window"
+      title="Close"
+      onclick={() => runWindowAction("close")}
+    >×</button>
+  </div>
+
+  {#if playerPanelOpen}
+    <aside
+      class="player-side-panel"
+      aria-label="Lyrics and album artwork panel"
+      style={`--player-panel-width:${playerPanelWidth}px`}
+      transition:fade={{ duration: 180 }}
+    >
+      <div
+        class="player-panel-resize-handle"
+        role="slider"
+        aria-label="Player panel width"
+        aria-orientation="horizontal"
+        aria-valuemin={getPlayerPanelWidthLimits().min}
+        aria-valuemax={getPlayerPanelWidthLimits().max}
+        aria-valuenow={playerPanelWidth}
+        tabindex="0"
+        onpointerdown={startPlayerPanelResize}
+        onkeydown={handlePlayerPanelResizeKeydown}
+      ></div>
+      <header class="player-side-panel-header">
+        <div>
+          <h2>{lyricsVisible && artworkVisible ? "Now playing" : lyricsVisible ? "Lyrics" : currentTrack?.album.name ?? "No artwork"}</h2>
+        </div>
+        <button
+          class="settings-close"
+          type="button"
+          aria-label="Close player panel"
+          onclick={closePlayerPanel}
+        >×</button>
+      </header>
+
+      <div class:two-panel-features={lyricsVisible && artworkVisible} class="player-panel-content">
+      {#if lyricsVisible}
+        <section class="lyrics-panel side-lyrics-panel" aria-label="Lyrics">
+          <div class="lyrics-scroll" bind:this={lyricsContainer}>
+            {#if !currentTrack}
+              <div class="lyrics-empty">
+                <span>♫</span>
+                <p>Lyrics will appear here</p>
+                <small>Play a track to follow along</small>
+              </div>
+            {:else if lyricsStatus === "loading"}
+              <div class="lyrics-empty">
+                <span class="subtle-spinner"></span>
+                <p>Finding lyrics</p>
+                <small>Matching title, artist and album</small>
+              </div>
+            {:else if lyricsStatus === "synced"}
+              <div class="lyrics-content synced-lyrics">
+                {#each lyricsLines as line, index (index)}
+                  <button
+                    class:active={index === activeLyricIndex}
+                    class:passed={index < activeLyricIndex}
+                    class="lyric-line"
+                    data-lyric-index={index}
+                    type="button"
+                    title={`Seek to ${formatTime(line.timeMs / 1000)}`}
+                    aria-label={`Seek to ${formatTime(line.timeMs / 1000)}: ${line.text}`}
+                    disabled={!deviceReady}
+                    onclick={() => seekToLyric(line)}
+                  >{line.text}</button>
+                {/each}
+              </div>
+            {:else if lyricsStatus === "plain"}
+              <div class="lyrics-content plain-lyrics">
+                {#each plainLyrics.split(/\r?\n/) as line, index (index)}
+                  <p class="lyric-line">{line || "\u00a0"}</p>
+                {/each}
+              </div>
+            {:else if lyricsStatus === "missing"}
+              <div class="lyrics-empty">
+                <span>♪</span>
+                <p>Lyrics are not available</p>
+                <small>There is no matching entry for this track yet.</small>
+              </div>
+            {:else if lyricsStatus === "error"}
+              <div class="lyrics-empty">
+                <span>!</span>
+                <p>Could not load lyrics</p>
+                <small>Check your connection and try another track.</small>
+              </div>
+            {:else}
+              <div class="lyrics-empty">
+                <span>♪</span>
+                <p>Lyrics will appear here</p>
+                <small>Play a track to follow along</small>
+              </div>
+            {/if}
+          </div>
+          <div class="lyrics-footer">Lyrics provided by LRCLIB</div>
+        </section>
+      {/if}
+      {#if artworkVisible}
+        <div class="artwork-panel">
+          {#if coverFor(currentTrack)}
+            <img src={coverFor(currentTrack)} alt={`${currentTrack?.name ?? "Track"} album artwork`} />
+            <strong>{currentTrack?.name}</strong>
+            <div class="artwork-artist-list">
+              {#each currentTrack?.artists ?? [] as artist, index (artist.id)}
+                {#if index > 0}<span>, </span>{/if}
+                <button
+                  type="button"
+                  disabled={!artist.id}
+                  onclick={() => openArtist(artist.id)}
+                >{artist.name}</button>
+              {/each}
+            </div>
+          {:else}
+            <div class="collection-empty">Artwork will appear when a track is playing.</div>
+          {/if}
+        </div>
+      {/if}
+      </div>
+    </aside>
+  {/if}
+
   <section class="now-playing" aria-label="Spotify playback controls">
     <div class="mini-track">
       {#if coverFor(currentTrack)}
-        <button
-          class="mini-cover-button"
-          type="button"
-          aria-label="Expand album artwork"
-          onclick={() => (imageExpanded = true)}
-        >
+        <div class="mini-cover-button" aria-hidden="true">
           <img src={coverFor(currentTrack)} alt="" />
-        </button>
+        </div>
       {:else}
         <div class="mini-cover-placeholder">♫</div>
       {/if}
@@ -1634,6 +2361,37 @@
           {currentTrack?.artists.map((artist) => artist.name).join(", ") ??
             "Connect Spotify to begin"}
         </span>
+      </div>
+      <div class="playlist-action mini-playlist-action">
+        <button
+          class="mini-add-playlist"
+          type="button"
+          aria-label="Add current track to a playlist"
+          title="Add to playlist"
+          disabled={!currentTrack || playlists.length === 0 || addingToPlaylist}
+          aria-expanded={playlistMenuOpen}
+          onclick={() => {
+            playlistMenuTrack = currentTrack;
+            playlistMenuOpen = !playlistMenuOpen;
+          }}
+        >＋</button>
+        {#if playlistMenuOpen}
+          <div class="playlist-menu" role="menu" aria-label="Choose a playlist">
+            {#each playlists as playlist (playlist.id)}
+              <button
+                type="button"
+                role="menuitem"
+                disabled={addingToPlaylist}
+                onclick={() => addToPlaylist(playlist)}
+              >{playlist.name}</button>
+            {/each}
+            {#if playlistsHaveMore}
+              <button type="button" role="menuitem" onclick={loadMorePlaylists}>
+                Load more playlists…
+              </button>
+            {/if}
+          </div>
+        {/if}
       </div>
       <button
         class:liked={currentTrackLiked}
@@ -1702,18 +2460,39 @@
       </div>
     </div>
 
-    <label class="volume-control">
-      <span aria-hidden="true">◖</span>
-      <input
-        aria-label="Volume"
-        type="range"
-        min="0"
-        max="1"
-        step="0.01"
-        value={volume}
-        oninput={changeVolume}
-      />
-    </label>
+    <div class="player-tools">
+      <button
+        class:active-panel-tool={lyricsVisible}
+        class="player-panel-toggle lyrics-text-icon"
+        type="button"
+        aria-label="Show lyrics"
+        title="Lyrics"
+        aria-pressed={lyricsVisible}
+        onclick={toggleLyricsPanel}
+      >Тт</button>
+      <button
+        class:active-panel-tool={artworkVisible}
+        class="player-panel-toggle"
+        type="button"
+        aria-label="Show album artwork"
+        title="Album artwork"
+        aria-pressed={artworkVisible}
+        disabled={!currentTrack}
+        onclick={toggleArtworkPanel}
+      >▧</button>
+      <label class="volume-control">
+        <span aria-hidden="true">◖</span>
+        <input
+          aria-label="Volume"
+          type="range"
+          min="0"
+          max="1"
+          step="0.01"
+          value={volume}
+          oninput={changeVolume}
+        />
+      </label>
+    </div>
   </section>
 </div>
 
@@ -1864,7 +2643,7 @@
         <h3>{connected ? "Account connected" : "Account not connected"}</h3>
         <p class="settings-description">
           Your sign-in is saved securely for this Windows user. Sign out to remove
-          the stored session or reconnect to approve updated permissions.
+          the stored session, or reconnect to approve access for personalized Discover.
         </p>
         {#if connected}
           {#if !deviceReady}
@@ -1875,6 +2654,12 @@
               onclick={retryPlaybackConnection}
             >{playbackConnecting ? "Connecting playback…" : "Retry playback connection"}</button>
           {/if}
+          <button
+            class="secondary-button signout-button"
+            type="button"
+            disabled={connecting}
+            onclick={reauthorizeSpotify}
+          >{connecting ? "Connecting…" : "Reconnect and authorize"}</button>
           <button class="secondary-button signout-button" type="button" onclick={signOutSpotify}>
             Disconnect Spotify
           </button>
@@ -1883,32 +2668,11 @@
             class="secondary-button signout-button"
             type="button"
             disabled={connecting}
-            onclick={async () => {
-              await signOutSpotify();
-              await connectSpotify();
-            }}
+            onclick={reauthorizeSpotify}
           >{connecting ? "Connecting…" : "Reconnect and authorize"}</button>
         {/if}
       </section>
       <p class="settings-error" role="alert">{errorMessage}</p>
-    </dialog>
-  </div>
-{/if}
-
-{#if imageExpanded && currentTrack && coverFor(currentTrack)}
-  <div class="artwork-overlay">
-    <dialog open class="artwork-dialog" aria-modal="true" aria-label="Album artwork">
-      <button
-        class="artwork-close"
-        type="button"
-        aria-label="Close artwork"
-        onclick={() => (imageExpanded = false)}
-      >×</button>
-      <img src={coverFor(currentTrack)} alt={`${currentTrack.name} album artwork`} />
-      <div class="artwork-caption">
-        <strong>{currentTrack.name}</strong>
-        <span>{currentTrack.artists.map((artist) => artist.name).join(", ")}</span>
-      </div>
     </dialog>
   </div>
 {/if}

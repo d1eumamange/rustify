@@ -35,11 +35,19 @@ jobs:
           releaseBody: |
             ## Русский
 
-            Альфа-версия Rustify для Windows с исправлением подключения Spotify и проверкой подписанных обновлений.
+            ### Новое
+            - Поиск плейлистов и подкастов Spotify, а также персональные подборки в Discover.
+            - Популярные треки на странице артиста с загрузкой следующих результатов; исправлена пагинация Spotify.
+            - Текст песни и обложка в изменяемой боковой панели; переход к артисту по нажатию на его имя.
+            - Профиль Spotify открывается в браузере; обновлены элементы управления плеером и компоновка интерфейса.
 
             ## English
 
-            Rustify alpha for Windows with a Spotify sign-in fix and signed in-app update checks.
+            ### What's new
+            - Search Spotify playlists and podcasts, plus personalized selections in Discover.
+            - Popular tracks on artist pages with pagination; fixed Spotify artist-track search paging.
+            - Lyrics and album artwork in a resizable side panel; click an artist name to open their page.
+            - Spotify profiles open in the browser; refined player controls and interface layout.
           releaseDraft: false
           prerelease: false
           args: --bundles nsis

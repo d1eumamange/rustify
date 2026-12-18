@@ -625,6 +625,45 @@ fn open_spotify_auth(url: String) -> Result<(), String> {
     open_external_url(&url)
 }
 
+fn is_allowed_spotify_web_url(value: &str) -> bool {
+    let parsed = match url::Url::parse(value) {
+        Ok(parsed) => parsed,
+        Err(_) => return false,
+    };
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("open.spotify.com")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+
+    let mut segments = match parsed.path().strip_prefix('/') {
+        Some(path) => path.split('/'),
+        None => return false,
+    };
+    let section = segments.next().unwrap_or_default();
+    let id = segments.next().unwrap_or_default();
+    let has_extra_segment = segments.next().is_some();
+    !has_extra_segment
+        && matches!(section, "user" | "show" | "episode")
+        && !id.is_empty()
+        && id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
+}
+
+#[tauri::command]
+fn open_spotify_web_url(url: String) -> Result<(), String> {
+    if !is_allowed_spotify_web_url(&url) {
+        return Err("Only Spotify profile and podcast URLs may be opened".into());
+    }
+    open_external_url(&url)
+}
+
 #[cfg(windows)]
 fn open_external_url(url: &str) -> Result<(), String> {
     use std::ffi::OsStr;
@@ -768,7 +807,8 @@ pub fn run() {
             stop,
             seek,
             set_volume,
-            get_playback_status
+            get_playback_status,
+            open_spotify_web_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running Rustify");
@@ -776,7 +816,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_proxy_url;
+    use super::{is_allowed_spotify_web_url, parse_proxy_url};
 
     #[test]
     fn accepts_plain_http_proxy_urls() {
@@ -790,5 +830,27 @@ mod tests {
         assert!(parse_proxy_url("http://user:pass@127.0.0.1:8080").is_err());
         assert!(parse_proxy_url("socks5://127.0.0.1:1080").is_err());
         assert!(parse_proxy_url("https://127.0.0.1:8443").is_err());
+    }
+
+    #[test]
+    fn allows_only_supported_spotify_web_pages() {
+        assert!(is_allowed_spotify_web_url(
+            "https://open.spotify.com/user/abc123"
+        ));
+        assert!(is_allowed_spotify_web_url(
+            "https://open.spotify.com/show/abc123"
+        ));
+        assert!(is_allowed_spotify_web_url(
+            "https://open.spotify.com/episode/abc123"
+        ));
+        assert!(!is_allowed_spotify_web_url(
+            "https://evil.example/user/abc123"
+        ));
+        assert!(!is_allowed_spotify_web_url(
+            "https://open.spotify.com/track/abc123"
+        ));
+        assert!(!is_allowed_spotify_web_url(
+            "https://open.spotify.com/show/abc123?redirect=https://evil.example"
+        ));
     }
 }
